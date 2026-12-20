@@ -539,11 +539,35 @@ impl<DP: DependencyProvider> State<DP> {
                 }
             }
         }
+        let unary = self.incompatibility_store[id].iter().nth(1).is_none();
         for (pkg, term) in self.incompatibility_store[id].iter() {
             if cfg!(debug_assertions) {
                 assert_ne!(term, &crate::term::Term::any());
             }
-            self.incompatibilities.entry(pkg).or_default().push(id);
+            let list = self.incompatibilities.entry(pkg).or_default();
+            if unary {
+                // Propagation visits this unary clause first. It either finds
+                // a conflict and stops scanning, or leaves the assignments
+                // disjoint from this term. In the latter case, every older
+                // clause whose term for this package is a subset will also
+                // be contradicted. The same order holds after a backjump.
+                //
+                // Omit those visits on this list alone. Other packages may
+                // still need to propagate the clause. Keep dependencies
+                // for inspection and all original causes in the proof arena.
+                //
+                // A short suffix catches successively wider exclusions
+                // without comparing every pair of unrelated clauses.
+                const LOOKBACK: usize = 8;
+                let start = list.len().saturating_sub(LOOKBACK);
+                list.extract_if(start.., |past| {
+                    let past = &self.incompatibility_store[*past];
+                    past.as_dependency().is_none()
+                        && past.get(pkg).is_some_and(|t| t.subset_of(term))
+                })
+                .for_each(drop);
+            }
+            list.push(id);
         }
     }
 
@@ -595,7 +619,50 @@ mod dependency_merge_tests {
 
     use crate::{OfflineDependencyProvider, Ranges, VersionSet};
 
-    use super::State;
+    use super::{Incompatibility, State};
+
+    #[test]
+    fn newer_exclusion_covers_only_one_package_of_a_learned_clause() {
+        let mut state: State<OfflineDependencyProvider<&str, Ranges<u32>>> = State::init("root", 0);
+        let a = state.package_store.alloc("a");
+        let b = state.package_store.alloc("b");
+        let c = state.package_store.alloc("c");
+        state.add_incompatibility(Incompatibility::no_versions(a, Ranges::singleton(1u32)));
+        let unrelated = state.incompatibilities[&a][0];
+
+        // a>=10 needs b==2, which needs c==3. Learn that a>=10 needs c==3.
+        state.add_incompatibility_from_dependencies(
+            a,
+            Ranges::higher_than(10u32),
+            [("b", Ranges::singleton(2u32))],
+        );
+        state.add_incompatibility_from_dependencies(
+            b,
+            Ranges::singleton(2u32),
+            [("c", Ranges::singleton(3u32))],
+        );
+        let ab = state.incompatibilities[&a][1];
+        let bc = state.incompatibilities[&c][0];
+        state.add_incompatibility(Incompatibility::prior_cause(
+            ab,
+            bc,
+            b,
+            &state.incompatibility_store,
+        ));
+        let ac = state.incompatibilities[&a][2];
+        assert_eq!(state.incompatibilities[&c], [bc, ac]);
+
+        // Only the list for a can omit the learned clause from now on.
+        for lower in [9u32, 8] {
+            let exclusion = state
+                .incompatibility_store
+                .alloc(Incompatibility::no_versions(a, Ranges::higher_than(lower)));
+            state.merge_incompatibility(exclusion);
+            assert_eq!(state.incompatibilities[&a], [unrelated, ab, exclusion]);
+            assert_eq!(state.incompatibilities[&c], [bc, ac]);
+            assert_eq!(state.incompatibility_store[ac].causes(), Some((ab, bc)));
+        }
+    }
 
     #[test]
     fn merge_dependencies_with_hash_collisions() {
