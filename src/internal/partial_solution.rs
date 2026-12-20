@@ -11,6 +11,7 @@ use std::num::NonZeroU32;
 use priority_queue::PriorityQueue;
 use rustc_hash::FxHasher;
 
+use crate::internal::removed::Removed;
 use crate::internal::{
     Arena, HashArena, Id, IncompDpId, IncompId, Incompatibility, Relation, SmallMap, SmallVec,
 };
@@ -94,24 +95,15 @@ pub struct PartialSolution<DP: DependencyProvider> {
     next_global_index: u32,
     /// The number of decisions that have been made, equal to the number of packages with decisions.
     current_decision_level: DecisionLevel,
-    /// Store for all known package decisions and package derivations.
+    /// The first `current_decision_level` entries are decided packages in
+    /// decision order. Their current terms are the decided versions.
     ///
-    /// "assignment" refers to both packages with decisions and package with only derivations and
-    /// no decision yet. We combine this in a single index map with a decisions section in front and
-    /// a derivations sections in the back, where making a decision moves a package from the
-    /// derivations sections to the decisions section.
-    ///
-    /// `[..current_decision_level]`: Packages that have had a decision made, sorted by the
-    /// `decision_level`. The section is can be seen as the partial solution, it contains a
-    /// mapping from package name to decided version. The sorting makes it very efficient to
-    /// extract the solution, and to backtrack to a particular decision level. The
-    /// `AssignmentsIntersection` is always a `Decision`.
-    ///
-    /// `[current_decision_level..]`: Packages that are dependencies of some other package,
-    /// but have not yet been decided. The `AssignmentsIntersection` is always a `Derivations`, the
-    /// derivations store the obligations from the decided packages.
+    /// The remaining packages have only derivations. Each package's last
+    /// derivation stores the intersection of its constraints.
     #[allow(clippy::type_complexity)]
     package_assignments: FnvIndexMap<Id<DP::P>, PackageAssignments<DP::P, DP::VS, DP::M>>,
+    #[allow(clippy::type_complexity)]
+    removed: Removed<Id<DP::P>, DatedDerivation<DP::P, DP::VS, DP::M>>,
     /// The undecided packages order by their `Priority`.
     ///
     /// The max heap allows quickly `pop`ing the highest priority package.
@@ -136,8 +128,8 @@ pub struct PartialSolution<DP: DependencyProvider> {
 /// decision.
 #[derive(Clone, Debug)]
 struct PackageAssignments<P: Package, VS: VersionSet, M: Eq + Clone + Debug + Display> {
-    /// Whether the assigment is a decision or a derivation.
-    assignments_intersection: AssignmentsIntersection<VS>,
+    /// A decision, if the package has been decided since the last derivation.
+    decision: Option<Decision<VS>>,
     /// All constraints on the package version from previous decisions, accumulated by decision
     /// level.
     dated_derivations: SmallVec<DatedDerivation<P, VS, M>>,
@@ -158,12 +150,19 @@ impl<P: Package, VS: VersionSet, M: Eq + Clone + Debug + Display> Display
             .collect();
         write!(
             f,
-            "decision range: {:?}..{:?}\nderivations:\n  {}\n,assignments_intersection: {}",
+            "decision range: {:?}..{:?}\nderivations:\n  {}\n,assignments_intersection: ",
             self.smallest_decision_level,
             self.highest_decision_level,
             derivations.join("\n  "),
-            self.assignments_intersection
-        )
+        )?;
+        match &self.decision {
+            Some(Decision {
+                global_index,
+                version,
+                ..
+            }) => write!(f, "Decision: level {global_index}, v = {version}"),
+            None => write!(f, "Derivations term: {}", self.derived_term()),
+        }
     }
 }
 
@@ -189,30 +188,11 @@ impl<P: Package, VS: VersionSet, M: Eq + Clone + Debug + Display> Display
 }
 
 #[derive(Clone, Debug)]
-enum AssignmentsIntersection<VS: VersionSet> {
-    /// A decision on package for version has been made at the given level.
-    Decision {
-        decision_level: u32,
-        version: VS::V,
-        /// The version, but as positive singleton term.
-        term: Term<VS>,
-    },
-    Derivations(Term<VS>),
-}
-
-impl<VS: VersionSet> Display for AssignmentsIntersection<VS> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Decision {
-                decision_level,
-                version,
-                term: _,
-            } => {
-                write!(f, "Decision: level {decision_level}, v = {version}")
-            }
-            Self::Derivations(term) => write!(f, "Derivations term: {term}"),
-        }
-    }
+struct Decision<VS: VersionSet> {
+    global_index: u32,
+    version: VS::V,
+    /// The selected version as a positive singleton term.
+    term: Term<VS>,
 }
 
 #[derive(Clone, Debug)]
@@ -233,6 +213,7 @@ impl<DP: DependencyProvider> PartialSolution<DP> {
         Self {
             next_global_index: 0,
             current_decision_level: DecisionLevel::ZERO,
+            removed: Removed::default(),
             package_assignments: FnvIndexMap::default(),
             prioritized_potential_packages: PriorityQueue::default(),
             outdated_priorities: FnvIndexSet::default(),
@@ -293,37 +274,27 @@ impl<DP: DependencyProvider> PartialSolution<DP> {
 
     /// Add a decision.
     pub fn add_decision(&mut self, package: Id<DP::P>, version: DP::V) {
-        // Check that add_decision is never used in the wrong context.
-        if cfg!(debug_assertions) {
-            match self.package_assignments.get_mut(&package) {
-                None => panic!("Derivations must already exist"),
-                Some(pa) => match &pa.assignments_intersection {
-                    // Cannot be called when a decision has already been taken.
-                    AssignmentsIntersection::Decision { .. } => {
-                        panic!("Already existing decision")
-                    }
-                    // Cannot be called if the versions is not contained in the terms' intersection.
-                    AssignmentsIntersection::Derivations(term) => {
-                        debug_assert!(
-                            term.contains(&version),
-                            "{package:?}: {version} was expected to be contained in {term}",
-                        )
-                    }
-                },
-            }
-        }
         let new_idx = self.current_decision_level.get() as usize;
-        self.current_decision_level = self.current_decision_level.increment();
+
         let (old_idx, _, pa) = self
             .package_assignments
             .get_full_mut(&package)
             .expect("Derivations must already exist");
+        if cfg!(debug_assertions) {
+            debug_assert!(pa.decision.is_none(), "Already existing decision");
+            let term = pa.derived_term();
+            debug_assert!(
+                term.contains(&version),
+                "{package:?}: {version} was expected to be contained in {term}"
+            );
+        }
+        self.current_decision_level = self.current_decision_level.increment();
         pa.highest_decision_level = self.current_decision_level;
-        pa.assignments_intersection = AssignmentsIntersection::Decision {
-            decision_level: self.next_global_index,
+        pa.decision = Some(Decision {
+            global_index: self.next_global_index,
             version: version.clone(),
             term: Term::exact(version),
-        };
+        });
         // Maintain that the beginning of the `package_assignments` Have all decisions in sorted order.
         if new_idx != old_idx {
             self.package_assignments.swap_indices(new_idx, old_idx);
@@ -354,46 +325,41 @@ impl<DP: DependencyProvider> PartialSolution<DP> {
         cause: IncompDpId<DP>,
         store: &Arena<Incompatibility<DP::P, DP::VS, DP::M>>,
     ) {
-        use indexmap::map::Entry;
-        let mut dated_derivation = DatedDerivation {
+        let level = self.current_decision_level;
+        let pa = self
+            .package_assignments
+            .entry(package)
+            .or_insert_with(|| PackageAssignments {
+                decision: None,
+                dated_derivations: SmallVec::empty(),
+                smallest_decision_level: level,
+                highest_decision_level: level,
+            });
+        assert!(
+            pa.decision.is_none(),
+            "add_derivation should not be called after a decision"
+        );
+        pa.highest_decision_level = level;
+        let term = match self.removed.next(&package, |d| d.cause == cause) {
+            Some(record) => record.accumulated_intersection,
+            None => {
+                let rhs = store[cause].get(package).unwrap().negate();
+                match pa.dated_derivations.last() {
+                    Some(prev) => prev.accumulated_intersection.intersection(&rhs),
+                    None => rhs,
+                }
+            }
+        };
+        if term.is_positive() {
+            self.outdated_priorities.insert(package);
+        }
+        pa.dated_derivations.push(DatedDerivation {
+            cause,
+            accumulated_intersection: term,
             global_index: self.next_global_index,
             decision_level: self.current_decision_level,
-            cause,
-            accumulated_intersection: store[cause].get(package).unwrap().negate(),
-        };
+        });
         self.next_global_index += 1;
-        match self.package_assignments.entry(package) {
-            Entry::Occupied(mut occupied) => {
-                let pa = occupied.get_mut();
-                pa.highest_decision_level = self.current_decision_level;
-                match &mut pa.assignments_intersection {
-                    // Check that add_derivation is never called in the wrong context.
-                    AssignmentsIntersection::Decision { .. } => {
-                        panic!("add_derivation should not be called after a decision")
-                    }
-                    AssignmentsIntersection::Derivations(t) => {
-                        *t = t.intersection(&dated_derivation.accumulated_intersection);
-                        dated_derivation.accumulated_intersection = t.clone();
-                        if t.is_positive() {
-                            self.outdated_priorities.insert(package);
-                        }
-                    }
-                }
-                pa.dated_derivations.push(dated_derivation);
-            }
-            Entry::Vacant(v) => {
-                let term = dated_derivation.accumulated_intersection.clone();
-                if term.is_positive() {
-                    self.outdated_priorities.insert(package);
-                }
-                v.insert(PackageAssignments {
-                    smallest_decision_level: self.current_decision_level,
-                    highest_decision_level: self.current_decision_level,
-                    dated_derivations: SmallVec::One([dated_derivation]),
-                    assignments_intersection: AssignmentsIntersection::Derivations(term),
-                });
-            }
-        }
     }
 
     #[cfg(feature = "unstable-state-api")]
@@ -406,9 +372,7 @@ impl<DP: DependencyProvider> PartialSolution<DP> {
             .unwrap()
             .iter()
             .filter(move |(_, pa)| pa.highest_decision_level == current_decision_level)
-            .filter_map(|(&p, pa)| {
-                Some((p, pa.assignments_intersection.potential_package_filter()?))
-            })
+            .filter_map(|(&p, pa)| Some((p, pa.potential_package_filter()?)))
     }
 
     #[cold]
@@ -421,7 +385,7 @@ impl<DP: DependencyProvider> PartialSolution<DP> {
             let Some(pa) = self.package_assignments.get(&p) else {
                 continue;
             };
-            let Some(r) = pa.assignments_intersection.potential_package_filter() else {
+            let Some(r) = pa.potential_package_filter() else {
                 continue;
             };
             let priority = prioritizer(p, r);
@@ -431,7 +395,7 @@ impl<DP: DependencyProvider> PartialSolution<DP> {
             let Some(pa) = self.package_assignments.get(&p) else {
                 continue;
             };
-            if let Some(r) = pa.assignments_intersection.potential_package_filter() {
+            if let Some(r) = pa.potential_package_filter() {
                 return Some((p, r));
             }
         }
@@ -445,13 +409,9 @@ impl<DP: DependencyProvider> PartialSolution<DP> {
         self.package_assignments
             .iter()
             .take(self.current_decision_level.get() as usize)
-            .map(|(&p, pa)| match &pa.assignments_intersection {
-                AssignmentsIntersection::Decision {
-                    decision_level: _,
-                    version: v,
-                    term: _,
-                } => (p, v.clone()),
-                AssignmentsIntersection::Derivations(_) => {
+            .map(|(&p, pa)| match &pa.decision {
+                Some(d) => (p, d.version.clone()),
+                None => {
                     // The invariant on the order in `self.package_assignments` was broken.
                     let mut context = String::new();
                     for (id, assignment) in self
@@ -459,10 +419,7 @@ impl<DP: DependencyProvider> PartialSolution<DP> {
                         .iter()
                         .take(self.current_decision_level.get() as usize)
                     {
-                        context.push_str(&format!(
-                            " * {:?} {:?}\n",
-                            id, assignment.assignments_intersection
-                        ));
+                        context.push_str(&format!(" * {id:?} {assignment}\n"));
                     }
                     panic!(
                         "Derivations in the Decision part. Decision level {}\n{}",
@@ -476,16 +433,16 @@ impl<DP: DependencyProvider> PartialSolution<DP> {
     /// Backtrack the partial solution to a given decision level.
     pub(crate) fn backtrack(&mut self, decision_level: DecisionLevel) {
         self.current_decision_level = decision_level;
+        let mut slots = self.removed.backtrack();
         self.package_assignments.retain(|p, pa| {
             if pa.smallest_decision_level > decision_level {
+                self.removed
+                    .retain(*p, &mut pa.dated_derivations, &mut slots);
                 // Remove all entries that have a smallest decision level higher than the backtrack target.
                 false
             } else if pa.highest_decision_level <= decision_level {
                 // Do not change entries older than the backtrack decision level target.
-                if pa
-                    .assignments_intersection
-                    .potential_package_filter()
-                    .is_some()
+                if pa.potential_package_filter().is_some()
                     && self.prioritized_potential_packages.get(p).is_none()
                 {
                     self.outdated_priorities.insert(*p);
@@ -510,13 +467,10 @@ impl<DP: DependencyProvider> PartialSolution<DP> {
 
                 // Update highest_decision_level.
                 pa.highest_decision_level = last.decision_level;
-
-                // Reset the assignments intersection.
-                pa.assignments_intersection =
-                    AssignmentsIntersection::Derivations(last.accumulated_intersection.clone());
+                pa.decision = None;
 
                 self.prioritized_potential_packages.remove(p);
-                if pa.assignments_intersection.term().is_positive() {
+                if last.accumulated_intersection.is_positive() {
                     self.outdated_priorities.insert(*p);
                 }
                 true
@@ -618,7 +572,7 @@ impl<DP: DependencyProvider> PartialSolution<DP> {
     pub fn term_intersection_for_package(&self, package: Id<DP::P>) -> Option<&Term<DP::VS>> {
         self.package_assignments
             .get(&package)
-            .map(|pa| pa.assignments_intersection.term())
+            .map(PackageAssignments::term)
     }
 
     /// Figure out if the satisfier and previous satisfier are of different decision levels.
@@ -692,14 +646,12 @@ impl<DP: DependencyProvider> PartialSolution<DP> {
         let accum_term = if let &Some(cause) = satisfier_cause {
             store[cause].get(satisfier_package).unwrap().negate()
         } else {
-            match &satisfier_pa.assignments_intersection {
-                AssignmentsIntersection::Derivations(_) => panic!("must be a decision"),
-                AssignmentsIntersection::Decision {
-                    decision_level: _,
-                    version: _,
-                    term,
-                } => term.clone(),
-            }
+            satisfier_pa
+                .decision
+                .as_ref()
+                .expect("must be a decision")
+                .term
+                .clone()
         };
 
         let incompat_term = incompat
@@ -758,13 +710,9 @@ impl<P: Package, VS: VersionSet, M: Eq + Clone + Debug + Display> PackageAssignm
         }
         // If it wasn't found in the derivations,
         // it must be the decision which is last (if called in the right context).
-        match &self.assignments_intersection {
-            AssignmentsIntersection::Decision {
-                decision_level: global_index,
-                version: _,
-                term: _,
-            } => (None, *global_index, self.highest_decision_level),
-            AssignmentsIntersection::Derivations(accumulated_intersection) => {
+        match &self.decision {
+            Some(d) => (None, d.global_index, self.highest_decision_level),
+            None => {
                 unreachable!(
                     concat!(
                         "while processing package {:?}: ",
@@ -773,40 +721,38 @@ impl<P: Package, VS: VersionSet, M: Eq + Clone + Debug + Display> PackageAssignm
                         "but instead it was a derivation. This shouldn't be possible! ",
                         "(Maybe your Version ordering is broken?)"
                     ),
-                    package, accumulated_intersection, start_term
+                    package,
+                    self.derived_term(),
+                    start_term
                 )
             }
         }
     }
-}
 
-impl<VS: VersionSet> AssignmentsIntersection<VS> {
-    /// Returns the term intersection of all assignments (decision included).
+    fn derived_term(&self) -> &Term<VS> {
+        // The first derivation creates the package assignment. Removing that
+        // derivation on backtrack removes the entire entry.
+        &self
+            .dated_derivations
+            .last()
+            .unwrap()
+            .accumulated_intersection
+    }
+
     fn term(&self) -> &Term<VS> {
-        match self {
-            Self::Decision {
-                decision_level: _,
-                version: _,
-                term,
-            } => term,
-            Self::Derivations(term) => term,
+        match &self.decision {
+            Some(d) => &d.term,
+            None => self.derived_term(),
         }
     }
 
-    /// A package is a potential pick if there isn't an already
-    /// selected version (no "decision")
-    /// and if it contains at least one positive derivation term
-    /// in the partial solution.
     fn potential_package_filter(&self) -> Option<&VS> {
-        match self {
-            Self::Decision { .. } => None,
-            Self::Derivations(term_intersection) => {
-                if term_intersection.is_positive() {
-                    Some(term_intersection.unwrap_positive())
-                } else {
-                    None
-                }
-            }
+        if self.decision.is_some() {
+            return None;
+        }
+        match self.derived_term() {
+            Term::Positive(versions) => Some(versions),
+            Term::Negative(_) => None,
         }
     }
 }

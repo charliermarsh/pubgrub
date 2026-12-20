@@ -6,6 +6,7 @@ mod arena;
 mod core;
 mod incompatibility;
 mod partial_solution;
+mod removed;
 mod small_map;
 mod small_vec;
 

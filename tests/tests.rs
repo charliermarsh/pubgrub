@@ -8,6 +8,92 @@ use std::convert::Infallible;
 
 type NumVS = Ranges<u32>;
 
+/// On a return to the same package, its saved terms may still be useful
+/// even though the indices and levels of their derivations have changed.
+#[cfg(feature = "unstable-state-api")]
+#[test]
+fn conflict_after_recreating_a_removed_history() {
+    use pubgrub::{State, Term};
+
+    type Solver = State<OfflineDependencyProvider<&'static str, NumVS>>;
+    let mut initial = Solver::init("root", 1);
+    let root = initial.root_package;
+    initial.unit_propagation(root).unwrap();
+    initial.add_package_version_dependencies(
+        root,
+        1,
+        NumVS::singleton(1u32),
+        ["gate", "a", "b", "c", "d"].map(|p| (p, NumVS::full())),
+    );
+    initial.unit_propagation(root).unwrap();
+    let gate = initial.package_store.alloc("gate");
+    initial.add_package_version_dependencies(gate, 1, NumVS::singleton(1u32), []);
+    initial.unit_propagation(gate).unwrap();
+
+    // Narrow the leaf in four steps to 5..7.
+    let leaf = initial.package_store.alloc("leaf");
+    for (p, r) in [("a", 1u32..100), ("b", 0..10), ("c", 5..100), ("d", 0..7)] {
+        let id = initial.package_store.alloc(p);
+        initial.add_package_version_dependencies(
+            id,
+            1,
+            NumVS::singleton(1u32),
+            [("leaf", NumVS::from_range_bounds(r))],
+        );
+        initial.unit_propagation(id).unwrap();
+    }
+
+    for suffix in [["c", "d"], ["d", "c"]] {
+        let mut state = initial.clone();
+        assert_eq!(state.backtrack_package(gate), Some(5));
+        assert!(
+            state
+                .partial_solution
+                .term_intersection_for_package(leaf)
+                .is_none()
+        );
+        // Start one level earlier. In one run, diverge after the first two causes.
+        for p in ["a", "b", suffix[0], suffix[1]] {
+            let id = state.package_store.alloc(p);
+            state.partial_solution.add_decision(id, 1);
+            state.unit_propagation(id).unwrap();
+            if p == suffix[0] {
+                let range = if p == "c" { 5u32..10 } else { 1u32..7 };
+                let expected = Term::Positive(NumVS::from_range_bounds(range));
+                assert_eq!(
+                    state.partial_solution.term_intersection_for_package(leaf),
+                    Some(&expected)
+                );
+            }
+        }
+        let term = Term::Positive(NumVS::from_range_bounds(5u32..7));
+        assert_eq!(
+            state.partial_solution.term_intersection_for_package(leaf),
+            Some(&term)
+        );
+
+        // A conflict undoes the last decision at its new level.
+        let kept = state.package_store.alloc(suffix[0]);
+        state.add_dependency(
+            kept,
+            NumVS::singleton(1u32),
+            (leaf, NumVS::from_range_bounds(5u32..7).complement()),
+        );
+        assert!(
+            state
+                .unit_propagation(leaf)
+                .unwrap()
+                .into_iter()
+                .next()
+                .is_some()
+        );
+        let undone = state.package_store.alloc(suffix[1]);
+        let decisions: Vec<_> = state.partial_solution.extract_solution().collect();
+        assert!(decisions.contains(&(kept, 1)));
+        assert!(!decisions.contains(&(undone, 1)));
+    }
+}
+
 /// Sibling forks can reuse incompatibility IDs without sharing cached contradictions.
 #[cfg(feature = "unstable-state-api")]
 #[test]
