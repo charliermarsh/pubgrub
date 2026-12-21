@@ -214,6 +214,8 @@
 
 mod error;
 mod package;
+#[cfg(feature = "unstable-state-api")]
+mod projection;
 mod provider;
 mod report;
 mod solver;
@@ -244,5 +246,8 @@ pub use version_set::VersionSet;
 // Unstable API for driving solver state directly.
 #[cfg(feature = "unstable-state-api")]
 pub use internal::{ConflictId, Dependency, Id, IncompatibilityArena, State};
+
+#[cfg(feature = "unstable-state-api")]
+pub use projection::SolvedGraph;
 
 mod internal;
