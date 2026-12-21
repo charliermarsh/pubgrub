@@ -78,7 +78,7 @@ struct DependencyKey<P: Package> {
 pub struct State<DP: DependencyProvider> {
     /// The root package and version.
     pub root_package: Id<DP::P>,
-    root_version: DP::V,
+    pub(crate) root_version: DP::V,
 
     /// All incompatibilities indexed by package.
     #[allow(clippy::type_complexity)]
